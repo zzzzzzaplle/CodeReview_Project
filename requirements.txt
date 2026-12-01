@@ -1,0 +1,2 @@
+PyJWT[crypto]>=2.10,<3
+zstandard>=0.23,<1

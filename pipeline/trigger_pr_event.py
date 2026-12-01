@@ -2,9 +2,9 @@
 OpenClaw PR 代码审查流水线的端到端触发与验证脚本。
 
 针对本地 Webhook 中转网关依次执行 4 个验证场景：
-1. 合法 HMAC 签名的 pull_request Webhook -> OpenClaw 隔离会话审查 + 双子 Agent 派生 + 产物落盘。
-2. 重复 head_sha 的 Webhook -> 幂等跳过，不重复调用大模型。
-3. 非法 HMAC 签名 -> 返回 HTTP 401 拒绝。
+1. Mock PR Webhook -> OpenClaw 隔离会话审查 + 双子 Agent 派生 + 产物落盘。
+2. 重复审查键的 Mock Webhook -> JobStore 幂等跳过，不重复调用大模型。
+3. 本地安全负向测试：向 GitHub 专用入口发送伪造签名，确认返回 HTTP 401。
 4. 超出 Diff Hunk 范围的行号 -> 自动降级至顶层 PR 汇总正文（避免 422 报错）。
 """
 
@@ -27,6 +27,7 @@ if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
 from diff_mapper import build_github_review_payload, parse_unified_diff
+from job_store import DEFAULT_JOB_DB_PATH
 from webhook_gateway import (
     DEFAULT_REPO_PATH,
     MIRROR_ARTIFACTS_DIR,
@@ -47,10 +48,11 @@ def _post_webhook(
     signature: str, #已经算好的HMAC签名
     event: str = "pull_request", #事件类型
     timeout: int = 300,
+    endpoint: str = "/webhook/mock",
 ) -> tuple[int, dict[str, Any]]: #返回状态码——响应字典
     raw = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        f"{base_url}/webhook/github",
+        f"{base_url}{endpoint}",
         data=raw,
         headers={
             "Content-Type": "application/json", #告诉网关按照json解析
@@ -77,11 +79,22 @@ def _get_sha(repo: pathlib.Path, ref: str) -> str:
     return res.stdout.strip()
 
 
-def _reset_idempotency_state() -> None:  #排除已经审查过的
-    for d in (PRIMARY_ARTIFACTS_DIR, MIRROR_ARTIFACTS_DIR): #主目录+镜像目录。d是文件夹
-        p = d / "reviewed_commits.json"                     #reviewedxxx.json记录那些commit已经审查过
-        if p.exists():                                      #如果存在就删除 
-            p.unlink()                                      #删除文件
+def _reset_idempotency_state() -> None:
+    """清空本次端到端演示使用的任务状态。"""
+
+    for path in (
+        DEFAULT_JOB_DB_PATH,
+        pathlib.Path(f"{DEFAULT_JOB_DB_PATH}-wal"),
+        pathlib.Path(f"{DEFAULT_JOB_DB_PATH}-shm"),
+    ):
+        if path.exists():
+            path.unlink()
+
+    # 清理旧版本留下的 JSON 去重文件，当前流程已不再使用它。
+    for directory in (PRIMARY_ARTIFACTS_DIR, MIRROR_ARTIFACTS_DIR):
+        legacy_path = directory / "reviewed_commits.json"
+        if legacy_path.exists():
+            legacy_path.unlink()
 
 
 def main() -> int:
@@ -121,7 +134,7 @@ def main() -> int:
         raw_pr = json.dumps(pr_payload).encode("utf-8") #json就是把python字段变成一段json文字
         valid_sig = _sign(raw_pr, secret) #用 hmac 把字节和暗号搅在一起，算出一串 "sha256=..."
 
-        print(f"[Scenario 1] Sending signed PR webhook for commit {head_sha[:12]} to {base_url}/webhook/github ...")
+        print(f"[Scenario 1] Sending mock PR webhook for commit {head_sha[:12]} to {base_url}/webhook/mock ...")
         code1, res1 = _post_webhook(base_url, pr_payload, valid_sig, timeout=300)#把信寄出去
         print("[Scenario 1] Response:", code1, json.dumps(res1, ensure_ascii=False))
         assert code1 == 200 and res1.get("ok") is True, f"Scenario 1 failed: {res1}"
@@ -158,15 +171,21 @@ def main() -> int:
             f"subagents={res1['subagent_count']}, spawn_calls={res1['sessions_spawn_count']}"
         )
 
-        # 场景 2：重复 Commit SHA 幂等性校验
+        # 场景 2：重复审查键的 JobStore 幂等性校验
         print(f"[Scenario 2] Re-sending duplicate commit {head_sha[:12]} ...")
         code2, res2 = _post_webhook(base_url, pr_payload, valid_sig, timeout=30)
         print("[Scenario 2] Response:", code2, json.dumps(res2, ensure_ascii=False))
-        assert code2 == 200 and res2.get("status") == "skipped_duplicate_sha", f"Scenario 2 failed: {res2}"
+        assert code2 == 200 and res2.get("status") == "skipped_duplicate_review", f"Scenario 2 failed: {res2}"
 
-        # 场景 3：非法 HMAC 签名拦截
-        print("[Scenario 3] Sending invalid HMAC signature ...")
-        code3, res3 = _post_webhook(base_url, pr_payload, "sha256=" + "0" * 64, timeout=15)
+        # 场景 3 只验证 GitHub 专用入口的验签边界，不代表真实 GitHub 调用。
+        print("[Scenario 3] Sending a forged request to the GitHub ingress ...")
+        code3, res3 = _post_webhook(
+            base_url,
+            pr_payload,
+            "sha256=" + "0" * 64,
+            timeout=15,
+            endpoint="/webhook/github",
+        )
         print("[Scenario 3] Response:", code3, json.dumps(res3, ensure_ascii=False))
         assert code3 == 401 and res3.get("error") == "invalid_hmac_signature", f"Scenario 3 failed: {res3}"
 

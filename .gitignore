@@ -16,6 +16,7 @@ desktop.ini
 .env
 .env.*
 *.token
+*.pem
 __pycache__/
 *.pyc
 

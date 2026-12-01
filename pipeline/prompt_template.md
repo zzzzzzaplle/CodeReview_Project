@@ -2,11 +2,11 @@
 Use the installed `code-review` skill to review this Pull Request.
 
 Repository (relative to workspace): {repo_rel_path}
-PR #{pr_number}: {pr_title}
-PR Description: {pr_body or '(none)'}
-Fixed point: {repo_ctx['base_ref']} ({repo_ctx['base_sha'][:12]}) 
+PR #{request.pr_number}: {request.pr_title}
+PR Description: {request.pr_body or '(none)'}
+Fixed point: {request.base_ref} ({repo_ctx['base_sha'][:12]})
 <!-- Fixed point 指的是改动前的参照版本。ctx：context（上下文）的缩写  -->
-Target: {repo_ctx['head_ref']} ({repo_ctx['head_sha'][:12]})
+Target: {request.head_ref} ({repo_ctx['head_sha'][:12]})
 Changed files: {', '.join(repo_ctx['changed_files'])}
 Standards: CODING_STANDARDS.md
 Spec: specs/inventory.md <!-- 假定是要校验库存规则 -->

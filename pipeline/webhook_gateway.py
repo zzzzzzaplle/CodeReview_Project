@@ -1,13 +1,8 @@
-"""OpenClaw 自动代码审查本地 GitHub Webhook 中转网关。
+"""OpenClaw 自动代码审查 Webhook 中转网关。
 
-核心职责：
-1. GitHub Webhook HMAC-SHA256 签名验签（X-Hub-Signature-256）。
-2. 事件过滤（仅处理 pull_request 的 opened / synchronize / reopened 动作）。
-3. 基于 Commit SHA 的幂等去重（artifacts/reviewed_commits.json）。
-4. 采集 Git 上下文并执行前置单元测试（npm test）。
-5. 转发请求至 OpenClaw Inbound Hook（POST /hooks/agent，隔离会话模式）。
-6. 从 OpenClaw SQLite 数据库提取主会话与子 Agent 会话的执行记录。
-7. 执行 Unified Diff Hunk 行号校验/自动降级并持久化审查产物。
+Mock 入口同步执行审查；GitHub 入口验签、落库后立即返回 202，
+再由线程池处理后台任务。两个入口共用 ReviewRequest、JobStore 和
+review_service.run_review。
 """
 
 from __future__ import annotations
@@ -17,17 +12,13 @@ import hmac
 import json
 import os
 import pathlib
-import re
-import shutil
 import sqlite3
-import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 import zstandard
 
@@ -36,39 +27,31 @@ PROJECT_ROOT = PIPELINE_DIR.parent
 if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
-from diff_mapper import build_github_review_payload, parse_unified_diff
+from job_store import DEFAULT_JOB_DB_PATH, JobRecord, JobStore
+from github_client import GitHubAppClient, PreparedRepository
+from review_errors import (
+    InvalidReviewRequestError,
+    JobDispatchError,
+    ReviewPipelineError,
+)
+from review_models import ReviewRequest, ReviewResult
+from review_service import DEFAULT_WORKSPACE, collect_repo_context, run_review
+from runtime_config import load_runtime_config
 
-OPENCLAW_CONFIG_PATH = pathlib.Path.home() / ".openclaw" / "openclaw.json"
 AGENT_SQLITE_PATH = pathlib.Path.home() / ".openclaw" / "agents" / "main" / "agent" / "openclaw-agent.sqlite"
 STATE_SQLITE_PATH = pathlib.Path.home() / ".openclaw" / "state" / "openclaw.sqlite"
-DEFAULT_WORKSPACE = pathlib.Path.home() / "CodeReview_Project" / "demo" / "openclaw-workspace"
 DEFAULT_REPO_PATH = DEFAULT_WORKSPACE / "review-case"
 
 PRIMARY_ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 MIRROR_ARTIFACTS_DIR = pathlib.Path.home() / "CodeReview_Project" / "artifacts"
 
 DEFAULT_WEBHOOK_SECRET = "local_demo_webhook_secret_2026"
-OPENCLAW_GATEWAY_BASE = "http://127.0.0.1:18789"
 
 
 def get_webhook_secret() -> str:
-    return os.environ.get("WEBHOOK_SECRET", DEFAULT_WEBHOOK_SECRET)
+    return load_runtime_config().get("WEBHOOK_SECRET", DEFAULT_WEBHOOK_SECRET)
 
 
-def load_openclaw_hook_config() -> tuple[str, str]:
-    cfg = json.loads(OPENCLAW_CONFIG_PATH.read_text(encoding="utf-8"))
-    hooks = cfg.get("hooks", {})
-    if not hooks.get("enabled"):
-        raise RuntimeError("OpenClaw hooks.enabled is not true in ~/.openclaw/openclaw.json")
-    token = hooks.get("token")
-    if not token or not isinstance(token, str): #这里的token是从本机读取的
-        raise RuntimeError("OpenClaw hooks.token is missing in ~/.openclaw/openclaw.json")
-    base_path = str(hooks.get("path") or "/hooks").rstrip("/")
-    port = int(cfg.get("gateway", {}).get("port") or 18789)
-    hook_url = f"http://127.0.0.1:{port}{base_path}/agent"
-    return hook_url, token
-
-#核对门禁密码，防骗子
 def verify_github_signature(raw_body: bytes, signature_header: str | None, secret: str) -> bool:
     if not signature_header or not signature_header.startswith("sha256="):
         return False
@@ -76,149 +59,82 @@ def verify_github_signature(raw_body: bytes, signature_header: str | None, secre
     return hmac.compare_digest(signature_header, expected)
 
 
-def _run_cmd(cmd: list[str], cwd: pathlib.Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    extra_bins = [
-        str(pathlib.Path.home() / ".local" / "node" / "bin"),
-        str(pathlib.Path.home() / ".npm-global" / "bin"),
-        "/opt/homebrew/bin",
-    ]
-    env["PATH"] = ":".join(extra_bins) + ":" + env.get("PATH", "")
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+def _require_payload_object(payload: dict[str, Any], field_name: str) -> dict[str, Any]:
+    value = payload.get(field_name)
+    if not isinstance(value, dict):
+        raise InvalidReviewRequestError(
+            f"{field_name} must be an object",
+            details={"field": field_name},
+        )
+    return value
+
+
+def build_mock_review_request(
+    payload: dict[str, Any],
+    *,
+    job_id: str | None = None,
+) -> ReviewRequest:
+    """把本地模拟 Payload 转换成统一的审查请求。"""
+
+    repository = _require_payload_object(payload, "repository")
+    pull_request = _require_payload_object(payload, "pull_request")
+    base = _require_payload_object(pull_request, "base")
+    head = _require_payload_object(pull_request, "head")
+    pr_body = pull_request.get("body")
+
+    return ReviewRequest(
+        job_id=job_id or f"mock-{uuid4().hex}",
+        source="mock",
+        repo_full_name=repository.get("full_name"),
+        pr_number=pull_request.get("number") or payload.get("number"),
+        pr_title=pull_request.get("title"),
+        pr_body="" if pr_body is None else pr_body,
+        action=payload.get("action"),
+        base_ref=base.get("ref"),
+        base_sha=base.get("sha"),
+        head_ref=head.get("ref"),
+        head_sha=head.get("sha"),
+        local_path=repository.get("local_path"),
+        force_rerun=payload.get("force_rerun", False),
     )
 
 
-def collect_repo_context(repo_path: pathlib.Path, base_ref: str, head_ref: str) -> dict[str, Any]:
-    if not (repo_path / ".git").exists():
-        raise FileNotFoundError(f"Git repository not found: {repo_path}")
+def build_github_review_request(
+    payload: dict[str, Any],
+    github_delivery_id: str | None,
+    *,
+    job_id: str | None = None,
+) -> ReviewRequest:
+    """把真实 GitHub Pull Request Payload 转换成统一的审查请求。"""
 
-    base_rev = _run_cmd(["git", "rev-parse", base_ref], repo_path)
-    if base_rev.returncode != 0:
-        raise ValueError(f"Invalid base_ref {base_ref}: {base_rev.stderr.strip()}")
-    head_rev = _run_cmd(["git", "rev-parse", head_ref], repo_path)
-    if head_rev.returncode != 0:
-        raise ValueError(f"Invalid head_ref {head_ref}: {head_rev.stderr.strip()}")
+    repository = _require_payload_object(payload, "repository")
+    if "local_path" in repository:
+        raise InvalidReviewRequestError(
+            "github request must not contain local_path",
+            details={"field": "repository.local_path"},
+        )
 
-    commits_res = _run_cmd(["git", "log", f"{base_ref}..{head_ref}", "--oneline"], repo_path)
-    files_res = _run_cmd(["git", "diff", "--name-only", f"{base_ref}...{head_ref}"], repo_path)
-    diff_res = _run_cmd(["git", "diff", "--unified=3", f"{base_ref}...{head_ref}"], repo_path)
-    if diff_res.returncode != 0 or not diff_res.stdout.strip():
-        raise ValueError(f"Diff is empty or failed for {base_ref}...{head_ref}")
+    pull_request = _require_payload_object(payload, "pull_request")
+    installation = _require_payload_object(payload, "installation")
+    base = _require_payload_object(pull_request, "base")
+    head = _require_payload_object(pull_request, "head")
+    pr_body = pull_request.get("body")
 
-    test_summary = "No package.json found; pre-review tests skipped."
-    test_returncode = None
-    if (repo_path / "package.json").exists():
-        test_res = _run_cmd(["npm", "test"], repo_path, timeout=60)
-        test_returncode = test_res.returncode
-        combined = "\n".join(part for part in [test_res.stdout.strip(), test_res.stderr.strip()] if part)
-        test_summary = f"exit_code={test_res.returncode}\n{combined[:3000]}"
-
-    return {
-        "repo_path": str(repo_path),
-        "base_ref": base_ref,
-        "head_ref": head_ref,
-        "base_sha": base_rev.stdout.strip(),
-        "head_sha": head_rev.stdout.strip(),
-        "commits": [line for line in commits_res.stdout.splitlines() if line.strip()],
-        "changed_files": [line for line in files_res.stdout.splitlines() if line.strip()],
-        "diff_text": diff_res.stdout,
-        "test_returncode": test_returncode,
-        "test_summary": test_summary,
-    }
-
-
-def build_review_prompt(
-    repo_rel_path: str,
-    pr_number: int,
-    pr_title: str,
-    pr_body: str,
-    repo_ctx: dict[str, Any],
-) -> str:
-    return f"""Use the installed `code-review` skill to review this Pull Request.
-
-Repository (relative to workspace): {repo_rel_path}
-PR #{pr_number}: {pr_title}
-PR Description: {pr_body or '(none)'}
-Fixed point: {repo_ctx['base_ref']} ({repo_ctx['base_sha'][:12]})
-Target: {repo_ctx['head_ref']} ({repo_ctx['head_sha'][:12]})
-Changed files: {', '.join(repo_ctx['changed_files'])}
-Standards: CODING_STANDARDS.md
-Spec: specs/inventory.md
-
-Pre-review unit test output (`npm test`):
-```text
-{repo_ctx['test_summary']}
-```
-
-Instructions (follow the `code-review` skill strictly):
-1. Validate the fixed point and run `git diff {repo_ctx['base_ref']}...{repo_ctx['head_ref']}` and `git log {repo_ctx['base_ref']}..{repo_ctx['head_ref']} --oneline` inside `{repo_rel_path}`.
-2. Read `CODING_STANDARDS.md`, `specs/inventory.md`, and `docs/agents/issue-tracker.md` inside `{repo_rel_path}`.
-3. You MUST call `sessions_spawn` twice in parallel to launch two independent read-only sub-agents:
-   - Sub-agent 1 (Standards): review against `CODING_STANDARDS.md` and the Fowler smell baseline from the `code-review` skill.
-   - Sub-agent 2 (Spec): review against `specs/inventory.md` (and note the failing unit test evidence).
-   Do not start nested review agents inside those two sub-agents. Do not modify files, commit, or push.
-4. Wait for both sub-agents to finish, then output separate `## Standards` and `## Spec` sections (preserving their independent findings and line references in `src/inventory.js`), plus a one-line summary per axis.
-5. At the very end of your final response, append a fenced ```json block with this exact schema so our gateway can post inline GitHub PR review comments:
-```json
-{{
-  "summary": "Brief overall review summary in Chinese or English",
-  "findings": [
-    {{
-      "axis": "Standards",
-      "file": "src/inventory.js",
-      "line": 6,
-      "severity": "MEDIUM",
-      "title": "Short finding title",
-      "body": "Detailed explanation citing CODING_STANDARDS.md or specs/inventory.md",
-      "suggestion": "Concrete fix suggestion"
-    }}
-  ]
-}}
-```
-Every finding must use 1-based line numbers from the new version of the changed file (`src/inventory.js`).
-"""
-
-
-def call_openclaw_hook(
-    hook_url: str,
-    hook_token: str,
-    hook_name: str,
-    message: str,
-    idempotency_key: str,
-    timeout_seconds: int = 240,
-) -> dict[str, Any]:
-    payload = {
-        "message": message,              # 刚才写好的任务书
-        "name": hook_name,               # 刚才贴的“姓名贴”
-        "agentId": "main",               # 派给主 Agent
-        "sessionMode": "isolated",       # 开全新独立小房间，不串台
-        "waitForCompletion": True,       # 死等它全干完再挂电话！
-        "deliver": False,                # 别自动往聊天群发通知，结果我自己收
-        "timeoutSeconds": timeout_seconds, # 给 AI 最多 240 秒（4 分钟）干活
-    }
-    req = urllib.request.Request(
-        hook_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {hook_token}",
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotency_key,
-        },
-        method="POST",
+    return ReviewRequest(
+        job_id=job_id or f"github-{uuid4().hex}",
+        source="github",
+        repo_full_name=repository.get("full_name"),
+        pr_number=pull_request.get("number") or payload.get("number"),
+        pr_title=pull_request.get("title"),
+        pr_body="" if pr_body is None else pr_body,
+        action=payload.get("action"),
+        base_ref=base.get("ref"),
+        base_sha=base.get("sha"),
+        head_ref=head.get("ref"),
+        head_sha=head.get("sha"),
+        github_installation_id=installation.get("id"),
+        github_delivery_id=github_delivery_id,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds + 30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenClaw hook HTTP {exc.code}: {err_body}") from exc
 
 
 def _decode_transcript_row(event_json: str | None, event_zstd: bytes | None) -> dict[str, Any] | None:
@@ -452,73 +368,10 @@ def collect_openclaw_run_evidence(hook_name: str, min_created_at_ms: int) -> dic
         state_conn.close()
 
 
-def parse_structured_findings(reply_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """从 OpenClaw 最终回复中提取结构化 JSON 摘要与审查发现列表。"""
-    fenced_blocks = re.findall(r"```json\s*(\{.*?\})\s*```", reply_text, flags=re.DOTALL)
-    candidates = list(reversed(fenced_blocks))
-
-    if not candidates:
-        # 回退策略：匹配包含 "findings" 字段的任意 JSON 对象
-        brace_matches = re.findall(r"(\{[^{}]*\"findings\"\s*:\s*\[.*?\]\s*\})", reply_text, flags=re.DOTALL)
-        candidates.extend(reversed(brace_matches))
-
-    for raw_json in candidates:
-        try:
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
-                summary = str(parsed.get("summary") or "").strip()
-                findings = [item for item in parsed["findings"] if isinstance(item, dict)]
-                return summary, findings
-        except json.JSONDecodeError:
-            continue
-
-    # 启发式回退：当模型未输出合法 JSON 代码块时，从文本中提取关键发现
-    fallback_findings: list[dict[str, Any]] = []
-    if re.search(r"\bq\b", reply_text) and ("CODING_STANDARDS" in reply_text or "Standards" in reply_text):
-        fallback_findings.append(
-            {
-                "axis": "Standards",
-                "file": "src/inventory.js",
-                "line": 6,
-                "severity": "MEDIUM",
-                "title": "参数命名违反 CODING_STANDARDS.md",
-                "body": "reserve(q) 使用单字符参数名 q，违反 CODING_STANDARDS.md 命名规范。",
-                "suggestion": "将参数 q 重命名为 quantity。",
-            }
-        )
-    if "Spec" in reply_text and ("库存" in reply_text or "stock" in reply_text.lower()):
-        fallback_findings.append(
-            {
-                "axis": "Spec",
-                "file": "src/inventory.js",
-                "line": 7,
-                "severity": "HIGH",
-                "title": "库存不足时未拦截预订",
-                "body": "reserve(q) 未校验 q > this.stock，违反 specs/inventory.md 第 2、3 条。",
-                "suggestion": "在扣减库存前增加 if (q > this.stock) return false; 检查。",
-            }
-        )
-    return "OpenClaw 完成双维度审查（已由文本回退提取结构化结果）。", fallback_findings
-
-
-def load_reviewed_commits(artifacts_dir: pathlib.Path) -> dict[str, Any]:
-    path = artifacts_dir / "reviewed_commits.json"
-    if not path.exists():
-        return {"commits": {}}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("commits"), dict):
-            return data
-    except json.JSONDecodeError:
-        pass
-    return {"commits": {}}
-
-
 def save_artifacts(
     review_payload: dict[str, Any],
     evidence: dict[str, Any],
     report_md: str,
-    reviewed_commits: dict[str, Any],
 ) -> None:
     targets = [PRIMARY_ARTIFACTS_DIR, MIRROR_ARTIFACTS_DIR]
     sanitized_evidence = {
@@ -537,30 +390,25 @@ def save_artifacts(
             encoding="utf-8",
         )
         (d / "review-report.md").write_text(report_md, encoding="utf-8")
-        (d / "reviewed_commits.json").write_text(
-            json.dumps(reviewed_commits, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
 
 
 def render_review_report_md(
-    pr_number: int,
-    pr_title: str,
-    repo_ctx: dict[str, Any],
-    hook_resp: dict[str, Any],
-    evidence: dict[str, Any],
-    review_payload: dict[str, Any],
+    request: ReviewRequest,
+    repo_path: pathlib.Path,
+    result: ReviewResult,
 ) -> str:
+    evidence = result.evidence
+    review_payload = result.github_review_payload
     stats = review_payload.get("_mapping_stats", {})
     main_s = evidence["main_session"]
     subagents = evidence["subagents"]
     lines = [
-        f"# PR #{pr_number} 自动代码审查报告",
+        f"# PR #{request.pr_number} 自动代码审查报告",
         "",
-        f"- **PR 标题**：{pr_title}",
-        f"- **仓库路径**：`{repo_ctx['repo_path']}`",
-        f"- **比较范围**：`{repo_ctx['base_sha'][:12]}...{repo_ctx['head_sha'][:12]}`",
-        f"- **OpenClaw Run ID**：`{hook_resp.get('runId')}`",
+        f"- **PR 标题**：{request.pr_title}",
+        f"- **仓库路径**：`{repo_path}`",
+        f"- **比较范围**：`{request.base_sha[:12]}...{request.head_sha[:12]}`",
+        f"- **OpenClaw Run ID**：`{result.run_id}`",
         f"- **主隔离会话 ID**：`{main_s.get('session_id')}`（模型：`{main_s.get('model')}`，状态：`{main_s.get('status')}`）",
         f"- **子 Agent 派生次数**：{main_s.get('sessions_spawn_count')}（直调：`{main_s.get('direct_spawn_tool_calls', 0)}`，code-mode exec：`{main_s.get('code_mode_spawn_exec_calls', 0)}`，捕获子 Agent 会话数：{len(subagents)}）",
         f"- **行号映射统计**：总发现 {stats.get('total_findings', 0)} 条，行内评论 {stats.get('inline_count', 0)} 条，自动降级 {stats.get('downgraded_count', 0)} 条",
@@ -568,7 +416,7 @@ def render_review_report_md(
         "## 前置单测执行结果",
         "",
         "```text",
-        repo_ctx["test_summary"],
+        result.test_summary,
         "```",
         "",
         "## OpenClaw 主 Agent 审查输出",
@@ -602,118 +450,165 @@ def render_review_report_md(
     return "\n".join(lines)
 
 
-def process_pull_request_event(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    action = payload.get("action")
-    if action not in {"opened", "synchronize", "reopened"}: 
-        return 200, {"ok": True, "status": "ignored_action", "action": action}
+def process_mock_review(
+    payload: dict[str, Any],
+    request: ReviewRequest,
+) -> ReviewResult:
+    """同步执行 Mock 审查并保存本地产物。"""
 
-    pr = payload.get("pull_request") or {}
-    pr_number = int(pr.get("number") or payload.get("number") or 1)
-    pr_title = str(pr.get("title") or "Untitled PR")
-    pr_body = str(pr.get("body") or "")
-    base_ref = str((pr.get("base") or {}).get("ref") or "HEAD~1")
-    head_ref = str((pr.get("head") or {}).get("ref") or "HEAD")
-    #这一段上面疯狂get实际上是校验每一个字段方便补充默认值
+    repo_path = pathlib.Path(request.local_path or "").resolve()
+    extra_findings = payload.get("inject_test_findings")
+    result = run_review(
+        request,
+        repo_path,
+        evidence_loader=collect_openclaw_run_evidence,
+        extra_findings=extra_findings if isinstance(extra_findings, list) else None,
+    )
+    evidence = result.evidence
+    review_payload = result.github_review_payload
+    report_md = render_review_report_md(request, repo_path, result)
+    save_artifacts(review_payload, evidence, report_md)
+    return result
 
-    repo_path_str = (payload.get("repository") or {}).get("local_path") or str(DEFAULT_REPO_PATH)
-    repo_path = pathlib.Path(repo_path_str).resolve()
-    repo_ctx = collect_repo_context(repo_path, base_ref, head_ref) #前置校验 查验仓库,查验版本,查验git log,diff.....并跑一遍npm test
-    head_sha = str((pr.get("head") or {}).get("sha") or repo_ctx["head_sha"])
 
-    # 避坑点 1：基于 Commit SHA 的幂等去重校验
-    reviewed_commits = load_reviewed_commits(PRIMARY_ARTIFACTS_DIR)
-    force_rerun = bool(payload.get("force_rerun"))
-    if head_sha in reviewed_commits["commits"] and not force_rerun:
-        return 200, {
-            "ok": True,
-            "status": "skipped_duplicate_sha",
-            "head_sha": head_sha,
-            "previous_review": reviewed_commits["commits"][head_sha],
+def build_review_response(
+    result: ReviewResult,
+    *,
+    status: str = "reviewed",
+) -> dict[str, Any]:
+    """生成 Mock 审查的简明 HTTP 响应。"""
+
+    evidence = result.evidence
+    review_payload = result.github_review_payload
+    main_session = evidence.get("main_session", {})
+    subagents = evidence.get("subagents", [])
+
+    return {
+        "ok": True,
+        "status": status,
+        "job_id": result.job_id,
+        "job_status": "reviewed",
+        "head_sha": result.head_sha,
+        "run_id": result.run_id,
+        "main_session_id": main_session.get("session_id"),
+        "direct_spawn_tool_calls": main_session.get("direct_spawn_tool_calls", 0),
+        "code_mode_spawn_exec_calls": main_session.get("code_mode_spawn_exec_calls", 0),
+        "sessions_spawn_count": main_session.get("sessions_spawn_count", 0),
+        "subagent_count": len(subagents),
+        "mapping_stats": review_payload.get("_mapping_stats", {}),
+    }
+
+
+def job_record_to_response(record: JobRecord) -> dict[str, Any]:
+    """返回查询任务时真正需要的状态和结果。"""
+
+    result_data = None
+    if record.result is not None:
+        result_data = {
+            "summary": record.result.summary,
+            "findings": [item.to_dict() for item in record.result.findings],
+            "github_review_payload": record.result.github_review_payload,
+            "run_id": record.result.run_id,
+            "test_summary": record.result.test_summary,
         }
 
-    try:
-        repo_rel_path = "./" + str(repo_path.relative_to(DEFAULT_WORKSPACE)) 
-    except ValueError: #把工作路径环换成OpenClaw的DEFAULT_WORKSPACE,万一用这个相对路径寻找失败,触发 ValueError,就还是用绝对路径
-        repo_rel_path = str(repo_path)
+    error_data = None
+    if record.error_code is not None:
+        error_data = {
+            "code": record.error_code,
+            "stage": record.error_stage,
+            "message": record.error_message,
+            "details": record.error_details,
+            "retryable": record.retryable,
+        }
 
-    hook_url, hook_token = load_openclaw_hook_config() #加载openclaw的webhook配置
-    hook_name = f"PRReview-{pr_number}-{head_sha[:8]}-{int(time.time())}" #起了一个名字 这个名字是用pr_num+sha+time拼起来的
-    prompt = build_review_prompt(repo_rel_path, pr_number, pr_title, pr_body, repo_ctx)
-
-    start_ms = int(time.time() * 1000)
-    hook_resp = call_openclaw_hook( #唤醒openclaw
-        hook_url=hook_url,
-        hook_token=hook_token,
-        hook_name=hook_name, #传入hook_name
-        message=prompt,#刚用build_review_prompt得到的提示词
-        idempotency_key=f"pr-{pr_number}-{head_sha[:12]}-{start_ms}",#靠这个识别本次对话
-    )
-
-    completion = hook_resp.get("completion") or {} #干完活会回复completion
-    if completion.get("status") != "ok":
-        raise RuntimeError(f"OpenClaw hook completion failed: {json.dumps(hook_resp)}")
-
-    # 短暂轮询，防止 HTTP 响应返回后 SQLite WAL 尚未落盘
-    evidence = None
-    last_err: Exception | None = None
-    for _ in range(10):
-        try:
-            evidence = collect_openclaw_run_evidence(hook_name, start_ms)#收集openclaw实际运行的证据,他的数据库是SQLite WAL模式
-            break
-        except Exception as exc:
-            last_err = exc
-            time.sleep(0.3)
-    if evidence is None:
-        raise RuntimeError(f"Failed to read OpenClaw SQLite evidence: {last_err}")
-
-    summary, findings = parse_structured_findings(evidence.get("raw_final_reply", ""))
-
-    # 可选的测试注入发现项，用于验证越界行号自动降级（场景 4）
-    extra_findings = payload.get("inject_test_findings")
-    if isinstance(extra_findings, list):
-        findings.extend(item for item in extra_findings if isinstance(item, dict))
-
-    valid_lines = parse_unified_diff(repo_ctx["diff_text"])
-    review_payload = build_github_review_payload(
-        commit_id=head_sha,
-        summary=summary,
-        findings=findings,
-        valid_lines_by_file=valid_lines,
-        test_summary=repo_ctx["test_summary"],
-    )
-    #登记已经审查
-    reviewed_commits["commits"][head_sha] = {
-        "reviewed_at": datetime.now(timezone.utc).isoformat(),
-        "pr_number": pr_number,
-        "run_id": hook_resp.get("runId"),
-        "main_session_id": evidence["main_session"]["session_id"],
-        "subagent_count": len(evidence["subagents"]),
-        "inline_count": review_payload["_mapping_stats"]["inline_count"],
-        "downgraded_count": review_payload["_mapping_stats"]["downgraded_count"],
-    }
-
-    report_md = render_review_report_md(#中文report markdown
-        pr_number=pr_number,
-        pr_title=pr_title,
-        repo_ctx=repo_ctx,
-        hook_resp=hook_resp,
-        evidence=evidence,
-        review_payload=review_payload,
-    )
-    save_artifacts(review_payload, evidence, report_md, reviewed_commits)
-
-    return 200, {
+    return {
         "ok": True,
-        "status": "reviewed",
-        "head_sha": head_sha,
-        "run_id": hook_resp.get("runId"),
-        "main_session_id": evidence["main_session"]["session_id"],
-        "direct_spawn_tool_calls": evidence["main_session"]["direct_spawn_tool_calls"],
-        "code_mode_spawn_exec_calls": evidence["main_session"]["code_mode_spawn_exec_calls"],
-        "sessions_spawn_count": evidence["main_session"]["sessions_spawn_count"],
-        "subagent_count": len(evidence["subagents"]),
-        "mapping_stats": review_payload["_mapping_stats"],
+        "job_id": record.job_id,
+        "review_key": record.review_key,
+        "status": record.status,
+        "source": record.request.source,
+        "repo_full_name": record.request.repo_full_name,
+        "pr_number": record.request.pr_number,
+        "head_sha": record.request.head_sha,
+        "attempt_count": record.attempt_count,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "started_at": record.started_at,
+        "finished_at": record.finished_at,
+        "result": result_data,
+        "error": error_data,
     }
+
+
+def mark_job_failed_safely(
+    job_store: JobStore,
+    job_id: str,
+    error: ReviewPipelineError,
+) -> None:
+    """尽力保存原始失败，不让二次落库异常覆盖它。"""
+
+    try:
+        job_store.mark_failed(job_id, error)
+    except ReviewPipelineError:
+        return
+
+
+def execute_github_job(job_store: JobStore, request: ReviewRequest) -> None:
+    """拉取指定 Commit、执行审查，再把 Review 发布回 GitHub。"""
+
+    github_client: GitHubAppClient | None = None
+    prepared: PreparedRepository | None = None
+    try:
+        job_store.mark_running(request.job_id)
+        github_client = GitHubAppClient.from_env()
+        prepared = github_client.prepare_repository(request)
+        result = run_review(
+            request,
+            prepared.path,
+            evidence_loader=collect_openclaw_run_evidence,
+            workspace_root=github_client.config.workspace_root,
+        )
+        job_store.mark_reviewed(request.job_id, result)
+        github_client.publish_review(request, result)
+        job_store.mark_published(request.job_id)
+    except ReviewPipelineError as exc:
+        mark_job_failed_safely(job_store, request.job_id, exc)
+    except Exception as exc:
+        error = ReviewPipelineError(
+            "unexpected GitHub background job failure",
+            details={"error_type": type(exc).__name__},
+            retryable=True,
+        )
+        mark_job_failed_safely(job_store, request.job_id, error)
+    finally:
+        if github_client is not None and prepared is not None:
+            try:
+                github_client.cleanup_repository(prepared)
+            except ReviewPipelineError:
+                pass
+
+
+class ReviewWebhookServer(ThreadingHTTPServer):
+    """同时持有 HTTP 服务、JobStore 和小型后台线程池。"""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        job_store: JobStore,
+        *,
+        max_workers: int = 2,
+    ) -> None:
+        self.job_store = job_store
+        self.background_executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="github-review",
+        )
+        super().__init__(server_address, WebhookHandler)
+
+    def server_close(self) -> None:
+        self.background_executor.shutdown(wait=True, cancel_futures=False)
+        super().server_close()
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
@@ -723,61 +618,291 @@ class WebhookHandler(BaseHTTPRequestHandler):
         # 屏蔽默认的 stderr HTTP 访问日志，避免干扰测试断言输出。
         return
 
-    def _send_json(self, status_code: int, body: dict[str, Any]) -> None:
+    @property
+    def review_server(self) -> ReviewWebhookServer:
+        return self.server  # type: ignore[return-value]
+
+    def _send_json(
+        self,
+        status_code: int,
+        body: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
-    def do_GET(self) -> None: #打招呼
-        if self.path == "/health":
+    def do_GET(self) -> None:
+        path = urlsplit(self.path).path
+        if path == "/health":
             self._send_json(200, {"ok": True, "service": "webhook_gateway"})
             return
+        if path.startswith("/jobs/"):
+            job_id = unquote(path.removeprefix("/jobs/"))
+            if not job_id or "/" in job_id:
+                self._send_json(404, {"ok": False, "error": "job_not_found"})
+                return
+            try:
+                record = self.review_server.job_store.get_job(job_id)
+            except ReviewPipelineError as exc:
+                self._send_pipeline_error(500, exc)
+                return
+            if record is None:
+                self._send_json(404, {"ok": False, "error": "job_not_found"})
+                return
+            self._send_json(200, job_record_to_response(record))
+            return
         self._send_json(404, {"ok": False, "error": "not_found"})
-    # 收到github event请求,进行处理请求
-    def do_POST(self) -> None: #接受post请求
-        if self.path != "/webhook/github":
-            self._send_json(404, {"ok": False, "error": "not_found"}) #安检1. 是否是寄到webhook/github这个窗口
+
+    def do_POST(self) -> None:
+        if self.path == "/webhook/mock":
+            self._handle_mock_webhook()
+            return
+        if self.path == "/webhook/github":
+            self._handle_github_webhook()
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def _read_body(self) -> bytes | None:
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+            return None
+        if content_length <= 0:
+            self._send_json(400, {"ok": False, "error": "empty_request_body"})
+            return None
+        return self.rfile.read(content_length)
+
+    def _decode_json(self, raw_body: bytes) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return None
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "invalid_json_object"})
+            return None
+        return payload
+
+    def _send_pipeline_error(
+        self,
+        status_code: int,
+        error: ReviewPipelineError,
+    ) -> None:
+        error_data = error.to_dict()
+        self._send_json(
+            status_code,
+            {
+                "ok": False,
+                "error": error_data["error_code"],
+                "stage": error_data["error_stage"],
+                "message": error_data["error_message"],
+                "retryable": error_data["retryable"],
+                "details": error_data["details"],
+            },
+        )
+
+    def _handle_mock_webhook(self) -> None:
+        if self.client_address[0] not in {"127.0.0.1", "::1"}:
+            self._send_json(403, {"ok": False, "error": "mock_endpoint_is_local_only"})
             return
 
-        content_length = int(self.headers.get("Content-Length") or "0")#安检2.看包裹有多重
-        raw_body = self.rfile.read(content_length)
+        raw_body = self._read_body()
+        if raw_body is None:
+            return
+        payload = self._decode_json(raw_body)
+        if payload is None:
+            return
 
-        sig = self.headers.get("X-Hub-Signature-256")
-        if not verify_github_signature(raw_body, sig, get_webhook_secret()): #安检3.拿到raw result 来验证
+        action = payload.get("action")
+        if action not in {"opened", "synchronize", "reopened"}:
+            self._send_json(
+                200,
+                {"ok": True, "status": "ignored_action", "action": action},
+            )
+            return
+
+        request: ReviewRequest | None = None
+        job_created = False
+        try:
+            request = build_mock_review_request(payload)
+            record, job_created = self.review_server.job_store.create_or_get_job(request)
+            if not job_created:
+                if record.result is not None:
+                    self._send_json(
+                        200,
+                        build_review_response(
+                            record.result,
+                            status="skipped_duplicate_review",
+                        ),
+                    )
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "skipped_duplicate_review",
+                            "job_id": record.job_id,
+                            "job_status": record.status,
+                            "head_sha": record.request.head_sha,
+                        },
+                    )
+                return
+
+            self.review_server.job_store.mark_running(request.job_id)
+            result = process_mock_review(payload, request)
+            self.review_server.job_store.mark_reviewed(request.job_id, result)
+            self._send_json(200, build_review_response(result))
+        except InvalidReviewRequestError as exc:
+            if request is not None and job_created:
+                mark_job_failed_safely(
+                    self.review_server.job_store,
+                    request.job_id,
+                    exc,
+                )
+            self._send_pipeline_error(400, exc)
+        except ReviewPipelineError as exc:
+            if request is not None and job_created:
+                mark_job_failed_safely(
+                    self.review_server.job_store,
+                    request.job_id,
+                    exc,
+                )
+            self._send_pipeline_error(500, exc)
+        except Exception as exc:
+            error = ReviewPipelineError(
+                "unexpected mock review failure",
+                details={"error_type": type(exc).__name__},
+            )
+            if request is not None and job_created:
+                mark_job_failed_safely(
+                    self.review_server.job_store,
+                    request.job_id,
+                    error,
+                )
+            self._send_pipeline_error(500, error)
+
+    def _handle_github_webhook(self) -> None:
+        raw_body = self._read_body()
+        if raw_body is None:
+            return
+
+        signature = self.headers.get("X-Hub-Signature-256")
+        if not verify_github_signature(raw_body, signature, get_webhook_secret()):
             self._send_json(401, {"ok": False, "error": "invalid_hmac_signature"})
             return
 
         event_type = self.headers.get("X-GitHub-Event")
-        if event_type != "pull_request":  #4.是否是PR?
-            self._send_json(200, {"ok": True, "status": "ignored_event", "event": event_type})
+        if event_type != "pull_request":
+            self._send_json(
+                200,
+                {"ok": True, "status": "ignored_event", "event": event_type},
+            )
             return
 
-        #5.加载数据 交给process_pull_request_event(payload)处理
-        try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except json.JSONDecodeError:
-            self._send_json(400, {"ok": False, "error": "invalid_json"})
+        payload = self._decode_json(raw_body)
+        if payload is None:
+            return
+
+        action = payload.get("action")
+        if action not in {"opened", "synchronize", "reopened"}:
+            self._send_json(
+                200,
+                {"ok": True, "status": "ignored_action", "action": action},
+            )
             return
 
         try:
-            code, result = process_pull_request_event(payload)
-            self._send_json(code, result)
-        except Exception as exc:
-            self._send_json(500, {"ok": False, "error": str(exc)})
+            request = build_github_review_request(
+                payload,
+                self.headers.get("X-GitHub-Delivery"),
+            )
+            record, created = self.review_server.job_store.create_or_get_job(request)
+        except InvalidReviewRequestError as exc:
+            self._send_pipeline_error(400, exc)
+            return
+        except ReviewPipelineError as exc:
+            self._send_pipeline_error(500, exc)
+            return
+
+        status_url = f"/jobs/{record.job_id}"
+        if not created:
+            self._send_json(
+                202,
+                {
+                    "ok": True,
+                    "status": "existing_job",
+                    "job_id": record.job_id,
+                    "job_status": record.status,
+                    "status_url": status_url,
+                },
+                headers={"Location": status_url},
+            )
+            return
+
+        try:
+            self.review_server.background_executor.submit(
+                execute_github_job,
+                self.review_server.job_store,
+                request,
+            )
+        except RuntimeError as exc:
+            error = JobDispatchError(
+                "failed to submit GitHub review job",
+                details={"error_type": type(exc).__name__},
+            )
+            mark_job_failed_safely(
+                self.review_server.job_store,
+                request.job_id,
+                error,
+            )
+            self._send_pipeline_error(503, error)
+            return
+
+        self._send_json(
+            202,
+            {
+                "ok": True,
+                "status": "accepted",
+                "job_id": record.job_id,
+                "job_status": record.status,
+                "status_url": status_url,
+            },
+            headers={"Location": status_url},
+        )
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), WebhookHandler)
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    job_store: JobStore | None = None,
+    max_workers: int = 2,
+) -> ReviewWebhookServer:
+    store = job_store or JobStore(DEFAULT_JOB_DB_PATH)
+    store.initialize()
+    return ReviewWebhookServer(
+        (host, port),
+        store,
+        max_workers=max_workers,
+    )
 
 
 def main() -> None:
     host = os.environ.get("GATEWAY_HOST", "127.0.0.1")
     port = int(os.environ.get("GATEWAY_PORT", "8765"))
     server = create_server(host, port)
-    print(f"Webhook relay listening on http://{host}:{port}/webhook/github")
+    print(
+        "Webhook relay listening on "
+        f"http://{host}:{server.server_address[1]}/webhook/mock and /webhook/github"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -6,7 +6,9 @@
 
 > GitHub 产生 PR 事件，企业服务收到通知并准备代码，再让 Coding Agent 审查，最后把结果发布回 PR。
 
-当前仓库已经跑通本地demo，但还没有连接真实 GitHub。暂时是两个入口：一个用于本地模拟，一个用于真实 PR。
+当前仓库已跑通本地 Mock，并已接入 GitHub App 鉴权、代码拉取和 Review 发布。两个入口分别用于本地模拟和真实 PR。
+
+本仓库已是 GitHub App 的安装仓库，最短真实 PR 验证步骤见 [用本仓库验证真实 PR 审查](github-self-review-check.md)。
 
 ## 2. 整体设计
 
@@ -41,7 +43,7 @@ POST /webhook/mock              POST /webhook/github
   写入 artifacts/    发布 GitHub Review
 ```
 
-`ReviewRequest` 是系统内部统一使用的审查任务，至少包含仓库、PR 编号、标题、base/head SHA 和请求来源。后面的代码不需要知道任务来自模拟接口还是真实 GitHub。
+`ReviewRequest` 是系统内部统一使用的审查任务，包含仓库、PR 编号、标题、base/head SHA 和请求来源。仓库准备和结果发布仍会区分 Mock/GitHub，但中间的 `run_review()` 共用同一套逻辑。
 
 ### 真实 GitHub 的处理过程
 
@@ -96,12 +98,11 @@ GitHub 发送 Webhook
 1. Webhook：GitHub → 我们的系统
 2. 发布 Review：我们的系统 → GitHub
 
-如果还需要查看后台任务状态，可以另外提供：
+后台任务状态通过下面的接口查询：
 
 `GET /jobs/{job_id}` 
-<!-- 如果设计这个功能很麻烦就暂不考虑 -->
 
-或者把状态记录在数据库：
+任务状态保存在 SQLite：
 
 ```text
 received → running → reviewed → published
@@ -125,6 +126,8 @@ received → running → reviewed → published
 ### `POST /webhook/github`
 
 这个接口接收真实 GitHub `pull_request` Webhook。
+
+该地址属于本项目的 Webhook 服务，需要配置到 GitHub App 中；实际运行时由 GitHub 调用。`trigger_pr_event.py` 不会用它执行模拟审查，只会发送一次伪造签名，验证该入口能够拒绝非法请求。
 
 - 使用 Webhook Secret 校验 `X-Hub-Signature-256`；
 - 只处理需要审查的 PR 动作；
@@ -167,42 +170,52 @@ OpenClaw 在独立会话中执行审查。当前 Prompt 要求两个只读子 Ag
 
 ## 5. 当前代码与目标架构的差距
 
-当前代码仍是本地验证版：
+当前代码已完成入口、任务状态和共用审查流程的分层，但真实 GitHub 操作尚未接入：
 
 - `trigger_pr_event.py` 构造假 PR，并在请求里传入 `local_path`；
-- `webhook_gateway.py` 只有一个 `/webhook/github`，同时承担接收、审查和保存结果；
-- 请求会同步等待 OpenClaw 完成；
-- 结果只写入本地，还没有使用 GitHub App 发布评论；
-- 去重只使用 head SHA，并且发生在读取 Diff 和运行测试之后。
+- `webhook_gateway.py` 已拆分 `/webhook/mock` 和 `/webhook/github`；
+- Mock 入口仍会同步等待 OpenClaw 完成；
+- GitHub 入口已实现验签、任务落库、线程池调度和 `202` 响应；
+- `GET /jobs/{job_id}` 已可查询状态、结果或错误；
+- GitHub App JWT、Installation Token、PR ref 拉取和 base/head SHA 校验已接入后台任务；
+- GitHub 任务审查成功后会调用 Review API，成功时进入 `published`；
+- Review API 失败时会保存 `publish_review` 阶段的错误；
+- `JobStore` 已按“仓库 + PR 编号 + head SHA”去重，并在运行测试和 Agent 前执行；
+- 两个入口已经把 Payload 转换成统一的 `ReviewRequest`；
+- Mock 已通过独立的 `run_review()` 执行审查并返回 `ReviewResult`；
+- `webhook_gateway.py` 仍暂时负责 OpenClaw 会话证据读取和本地产物保存；
+- `review_errors.py` 的统一异常已用于 HTTP 错误响应和 JobStore 失败记录；
+- `reviewed_commits.json` 已退出运行链路，SQLite 是唯一的任务状态来源。
 
 第一版重构按以下顺序进行：
 
-1. 把模拟入口改为 `/webhook/mock`，真实入口保留 `/webhook/github`；
-2. 两个入口都转换成统一的 `ReviewRequest`；
-3. 把共用审查逻辑从 HTTP 处理代码中分离出来；
-4. 让真实入口创建后台任务，模拟入口继续同步执行；
-5. 增加 GitHub App 鉴权、代码拉取和 Review 发布；
-6. 把去重状态和任务状态保存到可靠的数据库。
+1. 已完成：定义 `ReviewRequest`、`ReviewFinding`、`ReviewResult` 和统一异常；
+2. 已完成：独立实现 SQLite `JobStore`；
+3. 已完成：把模拟入口改为 `/webhook/mock`，真实入口保留 `/webhook/github`；
+4. 已完成：让两个入口都创建并校验统一的 `ReviewRequest`；
+5. 已完成：把 `run_review()` 从 HTTP 处理代码中分离出来，并返回 `ReviewResult`；
+6. 已完成：接入 `JobStore`，让真实入口创建后台任务，模拟入口继续同步执行；
+7. 已完成：GitHub App 鉴权、指定 Commit 拉取和 Review 发布。
 
-## 6. 后续怎样扩展
+## 6. 可扩展方向
 
-第一版可以先使用进程内任务队列和临时工作目录，但代码边界要允许替换：
+这个项目只用于验证架构思路，下面列出的内容表示“如果需要，可以怎样扩展”，不是项目后续必须完成的生产路线图。
 
-| 能力 | 第一版 | 后续可替换为 |
+| 能力 | 当前验证方案 | 可扩展为 |
 | --- | --- | --- |
-| 后台任务 | 进程内队列 | Redis、消息队列或企业任务平台 |
-| 任务状态 | SQLite | PostgreSQL 或企业数据库 |
+| 后台任务 | 进程内线程池 | Redis 或消息队列 |
+| 任务状态 | SQLite | PostgreSQL 等数据库 |
 | 代码目录 | 临时目录 | 仓库缓存加独立 Worktree |
 | 测试环境 | 本机受限进程 | 容器或企业沙箱 |
 | 审查平台 | GitHub | GitLab 或企业内部代码平台 |
 | 审查执行器 | OpenClaw | 其他 Agent Runtime |
 
-扩展时只替换对应模块，不改变“接收事件 → 准备代码 → Agent 审查 → 校验结果 → 发布评论”这条主流程。
+如果继续验证更复杂的场景，只需要替换对应模块，不改变“接收事件 → 准备代码 → Agent 审查 → 校验结果 → 发布评论”这条主流程。
 
 ### 可展开细节
 
 - GitHub App 权限与安装令牌获取；
-- `ReviewRequest` 字段定义；
+- SQLite 任务表字段与状态变化；
 - 后台任务的状态和重试规则；
 - 临时仓库的创建、清理与并发隔离；
 - GitHub Review API 的请求与失败处理。
