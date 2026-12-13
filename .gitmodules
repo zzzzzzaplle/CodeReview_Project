@@ -1,0 +1,3 @@
+[submodule "BossHunter"]
+	path = BossHunter
+	url = https://github.com/shengjidaguai-china/BossHunter.git
